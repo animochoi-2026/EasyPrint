@@ -28,6 +28,7 @@ from contextlib import contextmanager
 from typing import Callable
 
 from .print_log import log_event
+from .print_diagnostics import record, error_fields
 from .print_process import local_copy_for_print
 
 try:
@@ -95,12 +96,13 @@ def flatten_pdf_for_print(path: str, extra_metadata: dict | None = None) -> str 
         finally:
             out.close()
         return out_path
-    except Exception:
+    except Exception as exc:
         if out_path and os.path.exists(out_path):
             try:
                 os.remove(out_path)
             except OSError:
                 pass
+        record("pdf_flatten_failed", **error_fields(exc))
         return None
     finally:
         src.close()
@@ -142,6 +144,7 @@ def _persist_cache(local_flattened_path: str, cache_path: str) -> None:
         os.replace(tmp_target, cache_path)
         log_event(f"빠른인쇄 캐시 저장 성공: {cache_path}")
     except OSError as exc:
+        record("fast_cache_save_failed", **error_fields(exc))
         log_event(f"빠른인쇄 캐시 저장 실패(이번 인쇄는 정상 진행됨): {cache_path} - {exc}")
         try:
             if os.path.exists(tmp_target):
@@ -173,6 +176,7 @@ def prepare_print_path(original_path: str, on_stage: Callable[[str | None], None
                 pass
 
     if os.path.splitext(original_path)[0].endswith(CACHE_TAG):
+        record("input_fast_cache")
         with local_copy_for_print(original_path) as local_cache:
             yield local_cache
         return
@@ -187,12 +191,14 @@ def prepare_print_path(original_path: str, on_stage: Callable[[str | None], None
     if src_stat is not None and os.path.exists(cache_path):
         marker = _read_cache_marker(cache_path)
         if marker == (src_stat.st_mtime_ns, src_stat.st_size):
+            record("existing_fast_cache")
             with local_copy_for_print(cache_path) as local_cache:
                 yield local_cache
                 return
 
     with local_copy_for_print(original_path) as local_original:
         if not create_fast_pdf or not should_flatten_for_print(local_original):
+            record("original_pdf_selected", fast_pdf_enabled=create_fast_pdf)
             yield local_original
             return
 
@@ -201,6 +207,7 @@ def prepare_print_path(original_path: str, on_stage: Callable[[str | None], None
             extra_metadata = {"keywords": _cache_marker(src_stat.st_mtime_ns, src_stat.st_size)}
 
         _stage("빠른인쇄용으로 변환 중...")
+        record("flatten_started", dpi=FLATTEN_DPI)
         try:
             flattened = flatten_pdf_for_print(local_original, extra_metadata=extra_metadata)
         finally:

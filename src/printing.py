@@ -11,6 +11,7 @@ import time
 from .constants import FILE_LOCK_RETRY_COUNT, get_sumatra_path
 from .pdf_flatten import prepare_print_path
 from .print_log import log_event
+from .print_diagnostics import record, record_file
 from .print_process import run_print_process
 
 FILE_LOCK_RETRY_DELAY_SEC = 0.5
@@ -62,7 +63,9 @@ def print_pdf(
     abort_event가 세팅되면(강제 취소) 진행 중인 프로세스를 즉시 종료한다.
     """
     sumatra = get_sumatra_path()
+    record_file("source_pdf", path)
     if not os.path.exists(sumatra):
+        record("engine_missing")
         return False, f"SumatraPDF.exe를 찾을 수 없습니다: {sumatra}", False
 
     args = [sumatra, "-silent", "-exit-when-done"]
@@ -78,6 +81,7 @@ def print_pdf(
 
     started = time.monotonic()
     with prepare_print_path(path, on_stage=on_stage, create_fast_pdf=create_fast_pdf) as print_path:
+        record_file("prepared_pdf", print_path)
         args.append(print_path)
         prepared = time.monotonic()
         log_event(f"PDF 인쇄 전달: {path} | 범위={page_range.strip() or '전체'} | 매수={copies} | 실제 파일={print_path} | 준비 {prepared - started:.2f}초")

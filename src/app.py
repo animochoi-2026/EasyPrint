@@ -38,6 +38,8 @@ from tkinter import filedialog, messagebox, ttk
 from tkinterdnd2 import DND_FILES, TkinterDnD
 
 from .constants import APP_TITLE
+from . import diagnostic_sync
+from .print_diagnostics import Report, diagnostics_directory, local_capture, record
 from .control_panel import ControlPanel
 from .hwp_printing import print_hwp
 from .document_printing import WordUnavailableError, check_word_available, print_document
@@ -81,6 +83,7 @@ class App(TkinterDnD.Tk):
         self._metadata_results = queue.Queue()
         self._closing = False
         self._updating = False
+        self._next_diagnostic = None
 
         self._build_layout()
         self._register_drop_targets()
@@ -97,6 +100,7 @@ class App(TkinterDnD.Tk):
                 self._metadata_jobs.put((item.id, item.file_path))
         self._metadata_poll_id = self.after(100, self._poll_metadata)
         self._updater = UpdateUI(self)
+        diagnostic_sync.resume_sync()
 
     def _on_close_request(self) -> None:
         """정상 종료: 창 크기는 저장하고, 인쇄 리스트 스냅샷은 지운다
@@ -152,6 +156,10 @@ class App(TkinterDnD.Tk):
         ttk.Label(title_row, text="EasyPrint", style="Title.TLabel").pack(side="left")
         self.update_btn = ttk.Button(title_row, text=f"v{APP_VERSION} · 업데이트")
         self.update_btn.pack(side="right")
+        self.diagnostic_btn = ttk.Button(title_row, text="PDF 오류 진단", command=self._arm_pdf_diagnostics)
+        self.diagnostic_btn.pack(side="right", padx=6)
+        self.diagnostic_status = ttk.Label(title_row, style="Secondary.TLabel")
+        self.diagnostic_status.pack(side="right", padx=4)
         ttk.Label(header, text="파일을 놓고, 프린터를 고르고, 순서대로 인쇄하세요.", style="Secondary.TLabel").pack(anchor="w", pady=(3, 10))
         toolbar = ttk.Frame(header)
         toolbar.pack(fill="x")
@@ -179,6 +187,62 @@ class App(TkinterDnD.Tk):
         self.control_panel = ControlPanel(container, width=300)
         self.control_panel.grid(row=0, column=2, rowspan=3, sticky="ns")
         container.columnconfigure(2, weight=0, minsize=300)
+
+    def _arm_pdf_diagnostics(self):
+        if self._in_progress:
+            messagebox.showinfo("PDF 오류 진단", "인쇄를 시작하기 전에 진단을 켜 주세요.", parent=self)
+            return
+        if self._next_diagnostic is not None:
+            self._next_diagnostic = None
+            self.diagnostic_btn.configure(text="PDF 오류 진단")
+            return
+        folder = self._settings.get("diagnostic_folder") or diagnostic_sync.find_drive_folder()
+        if folder:
+            use_folder = messagebox.askyesnocancel(
+                "PDF 오류 진단", f"다음 PDF 한 건의 진단 로그를 다음 폴더에 자동 저장할까요?\n\n{folder}\n\n"
+                "예: 이 폴더 사용   /   아니요: 다른 폴더 선택\n"
+                "인쇄 데이터 크기, 디스크 여유 공간, 드라이버와 오류 코드를 기록합니다. "
+                "문서 내용·파일명은 공유 로그에서 제외합니다.", parent=self)
+            if use_folder is None:
+                return
+            if not use_folder:
+                folder = None
+        if not folder:
+            online = messagebox.askyesnocancel("진단 로그 수신 위치",
+                "인터넷 전송용 진단 접수 파일(.epdiag)을 사용하시겠습니까?\n\n"
+                "예: 접수 파일 선택   /   아니요: 동기화·공유 폴더 선택", parent=self)
+            if online is None:
+                return
+            if online:
+                path = filedialog.askopenfilename(title="EasyPrint 진단 접수 파일", parent=self,
+                                                  filetypes=[("진단 접수 파일", "*.epdiag")])
+                if path:
+                    self._arm_ticket(path)
+                return
+            folder = filedialog.askdirectory(title="진단 로그를 자동 저장할 공유 폴더 선택 (Google Drive 등)", parent=self)
+            if not folder:
+                return
+        self._next_diagnostic = str(folder)
+        self._settings["diagnostic_folder"] = str(folder)
+        save_settings(self._settings)
+        self.diagnostic_btn.configure(text="다음 PDF 진단 대기 · 취소")
+
+    def _arm_ticket(self, path):
+        if self._in_progress:
+            messagebox.showinfo("PDF 오류 진단", "인쇄를 시작하기 전에 접수 파일을 넣어 주세요.", parent=self)
+            return
+        try:
+            ticket = diagnostic_sync.load_ticket(path)
+        except (OSError, ValueError, TypeError, KeyError, AttributeError) as exc:
+            detail = str(exc) if type(exc) is ValueError and str(exc).startswith(("EasyPrint", "접수", "진단", "이미")) else "파일이 손상되었거나 열 수 없습니다."
+            messagebox.showerror("진단 접수 파일 확인", detail, parent=self)
+            return
+        if messagebox.askokcancel("PDF 오류 진단",
+                "다음 PDF 인쇄 한 건의 진단 로그를 접수 담당자의 Google Drive로 자동 전송합니다.\n"
+                "문서 내용과 파일명은 제외하고 디스크 공간, 인쇄 데이터 크기, 드라이버 및 오류를 기록합니다.\n\n"
+                "확인을 누른 뒤 평소처럼 해당 PDF를 인쇄하세요.", parent=self):
+            self._next_diagnostic = ticket
+            self.diagnostic_btn.configure(text="다음 PDF 진단 대기 · 취소")
 
     def _wire_control_panel(self) -> None:
         self.control_panel.create_fast_pdf_var.set(self._settings.get("create_fast_pdf") is True)
@@ -411,8 +475,56 @@ class App(TkinterDnD.Tk):
             self.after(0, self._maybe_run_auto_finish_action)
 
     def _print_one(self, item: PrintItem) -> str | None:
+        if self._next_diagnostic is not None and item.extension == ".pdf":
+            destination, self._next_diagnostic = self._next_diagnostic, None
+            self.after(0, self.diagnostic_btn.configure, {"text": "PDF 오류 진단"})
+            report = None
+            direct = False
+            try:
+                try:
+                    report = Report(diagnostics_directory(), self._run_printer)
+                    diagnostic_sync.set_active(report.filename, True)
+                    diagnostic_sync.enqueue(report, destination)
+                except OSError:
+                    # The incident itself may be a full local disk; try the chosen folder directly.
+                    if report is not None:
+                        diagnostic_sync.set_active(report.filename, False)
+                    if isinstance(destination, dict):
+                        raise
+                    report = Report(destination, self._run_printer)
+                    direct = True
+                report.on_observation_end = lambda: diagnostic_sync.set_active(report.filename, False)
+            except OSError as exc:
+                self.after(0, messagebox.showwarning, "진단 로그 저장 실패",
+                           f"저장 폴더를 확인해 주세요. 인쇄는 계속합니다.\n{exc}")
+            else:
+                self.after(0, self._show_diagnostic_status, report, direct)
+                with report.capture(item):
+                    return self._submit_item(item)
+        if item.extension == ".pdf":
+            with local_capture(item):
+                return self._submit_item(item)
+        return self._submit_item(item)
+
+    def _show_diagnostic_status(self, report, direct):
+        if self._closing:
+            return
+        if report.path.with_suffix(".expired").exists():
+            label = "접수 기간 만료 · 로컬 로그 보관"
+        elif direct:
+            label = "선택한 폴더에 기록 중"
+        elif report.path.with_suffix(".pending").exists():
+            label = "진단 기록·동기화 중"
+        else:
+            label = "진단 로그 저장 완료"
+        self.diagnostic_status.configure(text=label)
+        if label == "진단 기록·동기화 중":
+            self.after(3000, self._show_diagnostic_status, report, direct)
+
+    def _submit_item(self, item: PrintItem) -> str | None:
         """반환값: 프린터 장애가 감지되면 그 프린터 이름, 아니면 None."""
         ok, reason = check_file_ready(item.file_path)
+        record("source_check", readable=ok)
         is_fault = False
         printer: str | None = None
         if ok:
@@ -437,6 +549,7 @@ class App(TkinterDnD.Tk):
                 )
 
         aborted = self._abort_event.is_set()
+        record("app_result", accepted=ok, printer_fault=is_fault, cancelled=aborted)
         with self._lock:
             if is_fault:
                 item.status = PrintStatus.WAITING  # 이 파일 문제가 아니므로 재시도 대상으로 유지
@@ -561,6 +674,9 @@ class App(TkinterDnD.Tk):
         skipped: list[str] = []
         for path in paths:
             path = os.path.normpath(path)
+            if path.lower().endswith(".epdiag"):
+                self._arm_ticket(path)
+                continue
             if supported_extension(path) is None or not os.path.isfile(path):
                 skipped.append(path)
                 continue

@@ -196,7 +196,7 @@ class WordBatchTests(unittest.TestCase):
         worker = SimpleNamespace(
             items=items, _lock=threading.Lock(), _run_ids={i.id for i in items},
             _run_printer='Chosen printer', _run_create_fast_pdf=False, _stop_requested=False,
-            _abort_event=threading.Event(), _rerender=Mock(),
+            _abort_event=threading.Event(), _rerender=Mock(), _next_diagnostic=None,
             _refresh_item_and_counts=Mock(), _set_item_stage_note=Mock(),
             _on_worker_finished=Mock(), _show_printer_fault_dialog=Mock(),
             _show_word_unavailable_dialog=Mock(), _maybe_run_auto_finish_action=Mock(),
@@ -204,6 +204,7 @@ class WordBatchTests(unittest.TestCase):
         worker.after = lambda _, fn, *args: fn(*args)
         worker._pause_remaining_items = lambda: App._pause_remaining_items(worker)
         worker._print_one = lambda item: App._print_one(worker, item)
+        worker._submit_item = lambda item: App._submit_item(worker, item)
         return worker
 
     def test_missing_word_blocks_entire_mixed_batch_before_any_print(self):
